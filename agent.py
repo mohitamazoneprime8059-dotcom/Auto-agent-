@@ -292,4 +292,3 @@ if UPLOAD_YT:
             from googleapiclient.http import MediaFileUpload
 
             creds = Credentials(
-                
