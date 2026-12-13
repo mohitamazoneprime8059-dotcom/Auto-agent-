@@ -91,11 +91,15 @@ MODELS = [
 ]
 
 output_text = None
-used_model = None
+used_model = "local-fallback-pack"
 last_err = None
 
 for api_k in candidate_keys:
-    client = genai.Client(api_key=api_k)
+    try:
+        client = genai.Client(api_key=api_k)
+    except Exception as e:
+        last_err = e
+        continue
     for model_name in MODELS:
         for attempt in range(1, 3):
             try:
@@ -118,7 +122,19 @@ for api_k in candidate_keys:
         break
 
 if not output_text:
-    raise RuntimeError(f"All Gemini keys/models failed. Last error: {last_err}")
+    print(f"[SCRIPT] Gemini unavailable ({last_err}). Using local script fallback.")
+    output_text = (
+        f"Title: {TASK[:80]} #Shorts\n\n"
+        f"Hooks:\n"
+        f"- {TASK} ke peeche ki asli kahani aapne shayad hi suni hogi.\n"
+        f"- Ek aisa pal jahan sab kuch badal gaya.\n"
+        f"- Aakhir tak dekhiye {TASK} ka sach.\n\n"
+        f"Voiceover:\n"
+        f"Aaj hum baat kar rahe hain {TASK} ke baare mein. "
+        f"Har scene mein chhupa hai ek bada sabak aur ek naya mor. "
+        f"Poori kahani ko dhyan se samjhein aur aise hi aur videos ke liye jude rahein.\n\n"
+        f"Hashtags: #Shorts #Trending #Story #Viral #Hindi #Reels #Automation #Facts #Drama #Creator"
+    )
 
 narration_lines = []
 for line in output_text.splitlines():
@@ -127,7 +143,10 @@ for line in output_text.splitlines():
         continue
     if cleaned.startswith(("#", "*", "-", "|", "1.", "2.", "3.", "4.", "5.")):
         continue
-    narration_lines.append(cleaned)
+    if cleaned.lower().startswith(("title:", "hooks:", "voiceover:", "hashtags:")):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    if cleaned:
+        narration_lines.append(cleaned)
 
 narration_text = " ".join(narration_lines)[:1200].strip() or TASK
 
@@ -254,34 +273,31 @@ for idx, img_prompt in enumerate(scene_prompts, start=1):
     img_path = os.path.join(run_dir, f"scene_{idx}.jpg")
     saved_this_scene = False
 
-    if not saved_this_scene:
-        for api_k in candidate_keys:
-            try:
-                g_client = genai.Client(api_key=api_k)
-                for im_model in IMAGEN_MODELS:
-                    try:
-                        im_resp = g_client.models.generate_images(
-                            model=im_model,
-                            prompt=img_prompt,
-                            config={"number_of_images": 1, "aspect_ratio": "9:16"},
-                        )
-                        if im_resp and getattr(im_resp, "generated_images", None):
-                            img_bytes = im_resp.generated_images[0].image.image_bytes
-                            ok, reason = validate_and_save_image(img_bytes, img_path)
-                            if ok:
-                                raw_image_paths.append(img_path)
-                                image_labels.append(f"scene_{idx}.jpg (Imagen:{im_model} | {reason})")
-                                print(f"[IMG-GUARD] Saved scene_{idx} via Imagen:{im_model} ({reason})")
-                                saved_this_scene = True
-                                break
-                            else:
-                                print(f"[IMG-GUARD] Rejected Imagen:{im_model} for scene_{idx}: {reason}")
-                    except Exception as e:
-                        print(f"[IMAGEN] {im_model} failed for scene_{idx}: {e}")
-            except Exception as e:
-                print(f"[IMAGEN] Client init failed: {e}")
-            if saved_this_scene:
-                break
+    if not saved_this_scene and API_KEY.startswith("AIza"):
+        try:
+            g_client = genai.Client(api_key=API_KEY)
+            for im_model in IMAGEN_MODELS:
+                try:
+                    im_resp = g_client.models.generate_images(
+                        model=im_model,
+                        prompt=img_prompt,
+                        config={"number_of_images": 1, "aspect_ratio": "9:16"},
+                    )
+                    if im_resp and getattr(im_resp, "generated_images", None):
+                        img_bytes = im_resp.generated_images[0].image.image_bytes
+                        ok, reason = validate_and_save_image(img_bytes, img_path)
+                        if ok:
+                            raw_image_paths.append(img_path)
+                            image_labels.append(f"scene_{idx}.jpg (Imagen:{im_model} | {reason})")
+                            print(f"[IMG-GUARD] Saved scene_{idx} via Imagen:{im_model} ({reason})")
+                            saved_this_scene = True
+                            break
+                        else:
+                            print(f"[IMG-GUARD] Rejected Imagen:{im_model} for scene_{idx}: {reason}")
+                except Exception as e:
+                    print(f"[IMAGEN] {im_model} failed for scene_{idx}: {e}")
+        except Exception as e:
+            print(f"[IMAGEN] Client init failed: {e}")
 
     if not saved_this_scene and HF_TOKEN:
         hf_headers = {
