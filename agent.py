@@ -1,7 +1,9 @@
 import asyncio
 import datetime
+import io
 import json
 import os
+import random
 import re
 import subprocess
 import time
@@ -9,6 +11,7 @@ import urllib.parse
 import urllib.request
 from google import genai
 from google.genai import errors
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 KEEP_GEMINI_KEYS = [
     "AQ.Ab8RN6LlhCkKXhix34c4hyiuburZQyU-yTEUEz41Cq7CxzqgVQ",
@@ -40,7 +43,7 @@ MODE_PROMPTS = {
         "Create a complete creator & automation pack in Hinglish/Hindi-English mix:\n"
         "1. 3 Viral Hooks\n"
         "2. Clean Voiceover Script (plain spoken lines, no stage tags in brackets)\n"
-        "3. 4 Detailed 3D Emoji Visual/Image Prompts (in English for image AI)\n"
+        "3. 4 Detailed Visual/Image Prompts (in English for image AI)\n"
         "4. YouTube Title, Description & 10 Hashtags\n"
         "5. Next Automation Step"
     ),
@@ -48,7 +51,7 @@ MODE_PROMPTS = {
         "Create a high-retention short-form video pack in Hinglish:\n"
         "1. 3 Hooks\n"
         "2. Clean Voiceover Script\n"
-        "3. 4 3D Emoji Scene Prompts (English)\n"
+        "3. 4 Image/Scene Prompts (English)\n"
         "4. Title, Description & Hashtags"
     ),
     "automation_plan": (
@@ -122,7 +125,7 @@ for line in output_text.splitlines():
     cleaned = line.strip()
     if not cleaned:
         continue
-    if cleaned.startswith(("#", "*", "-", "1.", "2.", "3.", "4.", "5.")):
+    if cleaned.startswith(("#", "*", "-", "|", "1.", "2.", "3.", "4.", "5.")):
         continue
     narration_lines.append(cleaned)
 
@@ -147,137 +150,309 @@ except Exception as e:
     tts_status = f"Failed ({e})"
     print(f"[TTS] {tts_status}")
 
+
+def validate_and_save_image(raw_bytes, out_path, min_bytes=4000, min_dim=256):
+    if not raw_bytes or len(raw_bytes) < min_bytes:
+        return False, "too_small"
+    head = raw_bytes[:120].lstrip().lower()
+    if head.startswith((b"{", b"[", b"<html", b"<!doctype", b"error")):
+        return False, "not_image_payload"
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im.verify()
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            if w < min_dim or h < min_dim:
+                return False, f"low_res_{w}x{h}"
+            stat = ImageStat.Stat(rgb)
+            avg_std = sum(stat.stddev) / 3.0
+            avg_mean = sum(stat.mean) / 3.0
+            if avg_std < 6.0:
+                return False, f"flat_blank_image(std={avg_std:.1f})"
+            if avg_mean < 4.0 or avg_mean > 251.0:
+                return False, f"extreme_exposure(mean={avg_mean:.1f})"
+            rgb.save(out_path, format="JPEG", quality=92)
+        return True, f"ok_{w}x{h}_std{avg_std:.1f}"
+    except Exception as e:
+        return False, f"corrupt({e})"
+
+
+def generate_procedural_art(scene_idx, seed_text):
+    w, h = 1080, 1920
+    palettes = [
+        [(20, 10, 42), (88, 28, 110), (255, 175, 70), (12, 6, 24)],
+        [(10, 24, 48), (28, 82, 138), (90, 225, 255), (6, 12, 26)],
+        [(46, 12, 18), (132, 30, 42), (255, 120, 80), (16, 5, 8)],
+        [(14, 34, 26), (30, 98, 76), (120, 255, 185), (6, 16, 12)],
+    ]
+    top_c, bot_c, acc_c, fg_c = palettes[(scene_idx - 1) % len(palettes)]
+    rng = random.Random(scene_idx * 9973 + sum(ord(c) for c in seed_text))
+    img = Image.new("RGB", (w, h), top_c)
+    draw = ImageDraw.Draw(img, "RGBA")
+    for y in range(h):
+        t = y / float(h)
+        r = int(top_c[0] * (1 - t) + bot_c[0] * t)
+        g = int(top_c[1] * (1 - t) + bot_c[1] * t)
+        b = int(top_c[2] * (1 - t) + bot_c[2] * t)
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+    ox = rng.randint(260, 820)
+    oy = rng.randint(360, 760)
+    orad = rng.randint(150, 280)
+    for k in range(5, 0, -1):
+        rad = int(orad * (1 + k * 0.25))
+        draw.ellipse([ox - rad, oy - rad, ox + rad, oy + rad], fill=(*acc_c, int(35 / k)))
+    draw.ellipse([ox - orad, oy - orad, ox + orad, oy + orad], fill=(*acc_c, 180))
+    hy = rng.randint(1050, 1350)
+    pts = [(0, h), (0, hy)] + [(x, hy + rng.randint(-120, 110)) for x in range(120, w, 120)] + [(w, hy), (w, h)]
+    mid_c = tuple(max(0, int(c * 0.45)) for c in bot_c)
+    draw.polygon(pts, fill=(*mid_c, 245))
+    draw.rectangle([0, int(h * 0.78), w, h], fill=(*fg_c, 255))
+    for _ in range(70):
+        px, py, pr = rng.randint(0, w), rng.randint(0, h), rng.randint(3, 9)
+        draw.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(*acc_c, rng.randint(110, 230)))
+    img = img.filter(ImageFilter.GaussianBlur(0.6))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
 HF_IMAGE_MODELS = [
     "black-forest-labs/FLUX.1-schnell",
     "black-forest-labs/FLUX.1-dev",
-    "stabilityai/stable-diffusion-xl-base-1.0",
-    "stabilityai/stable-diffusion-3.5-large",
     "stabilityai/stable-diffusion-3.5-large-turbo",
+    "stabilityai/stable-diffusion-3.5-large",
+    "stabilityai/stable-diffusion-xl-base-1.0",
     "playgroundai/playground-v2.5-1024px-aesthetic",
     "SG161222/RealVisXL_V4.0",
     "Lykon/dreamshaper-xl-1-0",
     "prompthero/openjourney-v4",
-    "Onir AI/Onir-3D-Emoji-v1",
 ]
 
-emoji_scene_prompts = [
-    f"cute expressive 3D emoji character representing {TASK}, glossy clay 3D emoji style, big expressive eyes, vibrant studio lighting, clean background, 9:16",
-    f"dramatic 3D emoji reaction icon for {TASK}, smooth 3D render, bold emotion, rim lighting, high detail emoji art, 9:16",
-    f"funny clever 3D emoji scene about {TASK}, apple 3D emoji inspired style, soft shadows, crisp details, 9:16",
-    f"epic 3D emoji mascot expression for {TASK}, shiny 3D material, dynamic pose, vibrant colors, 9:16",
+IMAGEN_MODELS = [
+    "imagen-4.0-generate-001",
+    "imagen-3.0-generate-002",
+]
+
+POLLINATIONS_MODELS = [
+    "flux",
+    "flux-realism",
+    "turbo",
+]
+
+scene_prompts = [
+    f"{TASK}, dramatic cinematic lighting, ultra detailed vertical 9:16",
+    f"{TASK}, epic atmosphere, rich colors, sharp focus, 9:16 portrait",
+    f"{TASK}, moody dramatic shadows, high contrast editorial art, 9:16",
+    f"{TASK}, photorealistic cinematic frame, volumetric light, 9:16",
 ]
 
 raw_image_paths = []
 image_labels = []
 
-headers = {
-    "Authorization": f"Bearer {HF_TOKEN}",
-    "Content-Type": "application/json",
-}
-
-
-def try_free_emoji_endpoint(emoji_prompt: str, idx: int) -> bytes | None:
-    endpoints = [
-        f"https://image.pollinations.ai/prompt/{urllib.parse.quote(emoji_prompt)}?width=1080&height=1920&nologo=true&seed={idx * 101}",
-        f"https://pollinations.ai/p/{urllib.parse.quote(emoji_prompt)}?width=1080&height=1920&nologo=true&seed={idx * 202}",
-    ]
-    for url in endpoints:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=75) as r:
-                data = r.read()
-                if data and len(data) > 2000:
-                    return data
-        except Exception as e:
-            print(f"[FREE-EMOJI] Endpoint failed ({url}): {e}")
-    return None
-
-
-for idx, img_prompt in enumerate(emoji_scene_prompts, start=1):
-    img_path = os.path.join(run_dir, f"emoji_{idx}.jpg")
+for idx, img_prompt in enumerate(scene_prompts, start=1):
+    img_path = os.path.join(run_dir, f"scene_{idx}.jpg")
     saved_this_scene = False
 
-    if HF_TOKEN:
+    if not saved_this_scene:
+        for api_k in candidate_keys:
+            try:
+                g_client = genai.Client(api_key=api_k)
+                for im_model in IMAGEN_MODELS:
+                    try:
+                        im_resp = g_client.models.generate_images(
+                            model=im_model,
+                            prompt=img_prompt,
+                            config={"number_of_images": 1, "aspect_ratio": "9:16"},
+                        )
+                        if im_resp and getattr(im_resp, "generated_images", None):
+                            img_bytes = im_resp.generated_images[0].image.image_bytes
+                            ok, reason = validate_and_save_image(img_bytes, img_path)
+                            if ok:
+                                raw_image_paths.append(img_path)
+                                image_labels.append(f"scene_{idx}.jpg (Imagen:{im_model} | {reason})")
+                                print(f"[IMG-GUARD] Saved scene_{idx} via Imagen:{im_model} ({reason})")
+                                saved_this_scene = True
+                                break
+                            else:
+                                print(f"[IMG-GUARD] Rejected Imagen:{im_model} for scene_{idx}: {reason}")
+                    except Exception as e:
+                        print(f"[IMAGEN] {im_model} failed for scene_{idx}: {e}")
+            except Exception as e:
+                print(f"[IMAGEN] Client init failed: {e}")
+            if saved_this_scene:
+                break
+
+    if not saved_this_scene and HF_TOKEN:
+        hf_headers = {
+            "Authorization": f"Bearer {HF_TOKEN}",
+            "Content-Type": "application/json",
+        }
         for hf_model in HF_IMAGE_MODELS:
             try:
                 hf_url = f"https://router.huggingface.co/hf-inference/models/{hf_model}"
                 payload = json.dumps({"inputs": img_prompt}).encode("utf-8")
-                req = urllib.request.Request(hf_url, data=payload, headers=headers, method="POST")
+                req = urllib.request.Request(hf_url, data=payload, headers=hf_headers, method="POST")
                 with urllib.request.urlopen(req, timeout=75) as r:
                     img_bytes = r.read()
-                    if img_bytes and len(img_bytes) > 1000:
-                        with open(img_path, "wb") as img_f:
-                            img_f.write(img_bytes)
+                    ok, reason = validate_and_save_image(img_bytes, img_path)
+                    if ok:
                         raw_image_paths.append(img_path)
-                        image_labels.append(f"{os.path.basename(img_path)} ({hf_model})")
-                        print(f"[HF-EMOJI] Saved {img_path} using {hf_model}")
+                        image_labels.append(f"scene_{idx}.jpg (HF:{hf_model} | {reason})")
+                        print(f"[IMG-GUARD] Saved scene_{idx} via HF:{hf_model} ({reason})")
                         saved_this_scene = True
                         break
+                    else:
+                        print(f"[IMG-GUARD] Rejected HF:{hf_model} for scene_{idx}: {reason}")
             except Exception as e:
-                print(f"[HF-EMOJI] {hf_model} failed for emoji_{idx}: {e}")
+                print(f"[HF] {hf_model} failed for scene_{idx}: {e}")
 
     if not saved_this_scene:
-        free_bytes = try_free_emoji_endpoint(img_prompt, idx)
-        if free_bytes:
-            with open(img_path, "wb") as img_f:
-                img_f.write(free_bytes)
+        encoded_p = urllib.parse.quote(img_prompt)
+        for p_model in POLLINATIONS_MODELS:
+            try:
+                seed_val = random.randint(1000, 999999)
+                p_url = f"https://image.pollinations.ai/prompt/{encoded_p}?width=768&height=1344&model={p_model}&seed={seed_val}&nologo=true"
+                req = urllib.request.Request(p_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    img_bytes = r.read()
+                    ok, reason = validate_and_save_image(img_bytes, img_path)
+                    if ok:
+                        raw_image_paths.append(img_path)
+                        image_labels.append(f"scene_{idx}.jpg (Pollinations:{p_model} | {reason})")
+                        print(f"[IMG-GUARD] Saved scene_{idx} via Pollinations:{p_model} ({reason})")
+                        saved_this_scene = True
+                        break
+                    else:
+                        print(f"[IMG-GUARD] Rejected Pollinations:{p_model} for scene_{idx}: {reason}")
+            except Exception as e:
+                print(f"[POLLINATIONS] {p_model} failed for scene_{idx}: {e}")
+
+    if not saved_this_scene:
+        art_bytes = generate_procedural_art(idx, f"{TASK}_{idx}")
+        ok, reason = validate_and_save_image(art_bytes, img_path)
+        if ok:
             raw_image_paths.append(img_path)
-            image_labels.append(f"{os.path.basename(img_path)} (free-emoji-ai)")
-            print(f"[FREE-EMOJI] Saved {img_path}")
-            saved_this_scene = True
+            image_labels.append(f"scene_{idx}.jpg (2D-Art-Fallback | {reason})")
+            print(f"[IMG-GUARD] Saved scene_{idx} via 2D-Art-Fallback ({reason})")
 
-    if not saved_this_scene:
-        print(f"[EMOJI] Could not generate emoji_{idx}")
+
+def make_smooth_flow_clip(img_path, dur_sec, clip_idx, out_clip_path):
+    total_frames = max(60, int(round(dur_sec * 30)))
+    if clip_idx % 2 == 1:
+        zp = f"zoompan=z='1.0+0.14*(on/{total_frames})':x='iw/2-(iw/zoom/2)+(on/{total_frames})*24':y='ih/2-(ih/zoom/2)-(on/{total_frames})*18':d={total_frames}:s=1080x1920:fps=30"
+    else:
+        zp = f"zoompan=z='1.14-0.14*(on/{total_frames})':x='iw/2-(iw/zoom/2)-(on/{total_frames})*24':y='ih/2-(ih/zoom/2)+(on/{total_frames})*18':d={total_frames}:s=1080x1920:fps=30"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        img_path,
+        "-vf",
+        f"scale=1280:2280:force_original_aspect_ratio=increase,crop=1280:2280,{zp},format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "22",
+        "-t",
+        f"{dur_sec:.2f}",
+        out_clip_path,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return os.path.exists(out_clip_path) and os.path.getsize(out_clip_path) > 1000
+
 
 video_file = None
-video_status = "Skipped (no emoji images)"
+video_status = "Skipped"
+motion_notes = []
+
 if raw_image_paths:
     try:
         total_dur = 12.0
         if audio_file and os.path.exists(audio_file) and os.path.getsize(audio_file) > 500:
             probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_file],
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    audio_file,
+                ],
                 capture_output=True,
                 text=True,
                 check=True,
             )
             total_dur = max(6.0, float(probe.stdout.strip() or "12.0"))
 
-        per_img_dur = max(2.0, total_dur / len(raw_image_paths))
-        list_txt = os.path.join(run_dir, "scenes.txt")
+        per_img_dur = max(2.5, total_dur / len(raw_image_paths))
+        clip_paths = []
+
+        for idx, p in enumerate(raw_image_paths, start=1):
+            flow_clip = os.path.join(run_dir, f"flow_clip_{idx}.mp4")
+            if make_smooth_flow_clip(p, per_img_dur, idx, flow_clip):
+                clip_paths.append(flow_clip)
+                motion_notes.append(f"scene_{idx}:smooth-flow-motion")
+
+        list_txt = os.path.join(run_dir, "clips.txt")
         with open(list_txt, "w", encoding="utf-8") as lf:
-            for p in raw_image_paths:
-                abs_p = os.path.abspath(p).replace("'", "'\\''")
-                lf.write(f"file '{abs_p}'\n")
-                lf.write(f"duration {per_img_dur:.2f}\n")
-            last_p = os.path.abspath(raw_image_paths[-1]).replace("'", "'\\''")
-            lf.write(f"file '{last_p}'\n")
+            for cp in clip_paths:
+                abs_cp = os.path.abspath(cp).replace("'", "'\\''")
+                lf.write(f"file '{abs_cp}'\n")
 
         out_mp4 = os.path.join(run_dir, "short_video.mp4")
         has_audio = bool(audio_file and os.path.exists(audio_file) and os.path.getsize(audio_file) > 500)
         if has_audio:
             cmd = [
-                "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", list_txt,
-                "-i", audio_file,
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,format=yuv420p",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k",
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                list_txt,
+                "-i",
+                audio_file,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "22",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
                 "-shortest",
                 out_mp4,
             ]
         else:
             cmd = [
-                "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", list_txt,
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,format=yuv420p",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                list_txt,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "22",
                 out_mp4,
             ]
         subprocess.run(cmd, check=True)
         if os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1000:
             video_file = out_mp4
-            video_status = f"Rendered ({os.path.basename(video_file)})"
+            video_status = f"Rendered ({os.path.basename(video_file)} | {', '.join(motion_notes)})"
         print(f"[VIDEO] {video_status}")
     except Exception as e:
         video_status = f"Failed ({e})"
@@ -292,3 +467,53 @@ if UPLOAD_YT:
             from googleapiclient.http import MediaFileUpload
 
             creds = Credentials(
+                token=None,
+                refresh_token=YT_REFRESH_TOKEN,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=YT_CLIENT_ID,
+                client_secret=YT_CLIENT_SECRET,
+                scopes=["https://www.googleapis.com/auth/youtube.upload"],
+            )
+            youtube = build("youtube", "v3", credentials=creds)
+            short_title = (TASK[:90] + " #Shorts") if "#Shorts" not in TASK else TASK[:95]
+            body = {
+                "snippet": {
+                    "title": short_title,
+                    "description": f"{TASK}\n\n{output_text[:1500]}",
+                    "categoryId": "22",
+                },
+                "status": {
+                    "privacyStatus": "unlisted",
+                    "selfDeclaredMadeForKids": False,
+                },
+            }
+            media = MediaFileUpload(video_file, mimetype="video/mp4", resumable=True)
+            req_yt = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+            res_yt = req_yt.execute()
+            yt_status = f"Uploaded (videoId: {res_yt.get('id')}, privacy: unlisted)"
+            print(f"[YT] {yt_status}")
+        except Exception as e:
+            yt_status = f"Failed ({e})"
+            print(f"[YT] {yt_status}")
+    else:
+        yt_status = "Missing YT_REFRESH_TOKEN or video_file"
+        print(f"[YT] {yt_status}")
+
+report_path = os.path.join(run_dir, "result.md")
+with open(report_path, "w", encoding="utf-8") as f:
+    f.write(f"# Agent Result (`{safe_mode}`)\n\n")
+    f.write(f"- **Model:** `{used_model}`\n")
+    f.write(f"- **Task:** {TASK}\n")
+    f.write(f"- **TTS Status:** `{tts_status}`\n")
+    f.write(f"- **Video Status:** `{video_status}`\n")
+    f.write(f"- **YouTube Status:** `{yt_status}`\n")
+    if image_labels:
+        f.write(f"- **Images:** `{', '.join(image_labels)}`\n")
+    f.write("\n---\n\n")
+    f.write(output_text + "\n")
+
+print(f"=== DONE (model: {used_model}, dir: {run_dir}) ===")
+print(f"TTS: {tts_status}")
+print(f"VIDEO: {video_status}")
+print(f"YT: {yt_status}")
+print(output_text)
