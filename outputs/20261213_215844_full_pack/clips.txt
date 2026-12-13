@@ -1,0 +1,4 @@
+file '/home/runner/work/Auto-agent-/Auto-agent-/outputs/20261213_215844_full_pack/flow_clip_1.mp4'
+file '/home/runner/work/Auto-agent-/Auto-agent-/outputs/20261213_215844_full_pack/flow_clip_2.mp4'
+file '/home/runner/work/Auto-agent-/Auto-agent-/outputs/20261213_215844_full_pack/flow_clip_3.mp4'
+file '/home/runner/work/Auto-agent-/Auto-agent-/outputs/20261213_215844_full_pack/flow_clip_4.mp4'
