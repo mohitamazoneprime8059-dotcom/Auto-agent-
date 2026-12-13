@@ -1,0 +1,30 @@
+name: Auto Agent Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Agent ko kya kaam / automation karna hai?"
+        required: true
+        default: "Give me a YouTube Shorts idea, hook, script, and title"
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install google-genai
+
+      - name: Run Agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          USER_TASK: ${{ inputs.task }}
+        run: python agent.py
