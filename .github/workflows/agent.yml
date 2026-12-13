@@ -6,7 +6,18 @@ on:
       task:
         description: "Agent ko kya kaam / automation karna hai?"
         required: true
-        default: "Give me a YouTube Shorts idea, hook, script, and title"
+        default: "Mahabharat ke ek dramatic prasang par Shorts script, hooks aur visual prompts do"
+      mode:
+        description: "Mode: full_pack, shorts_pack, automation_plan, code"
+        required: false
+        default: "full_pack"
+      upload_yt:
+        description: "YouTube par auto-upload karna hai? (true/false)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
 
 jobs:
   run-agent:
@@ -20,11 +31,28 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Install dependencies
-        run: pip install google-genai
+        run: pip install google-genai edge-tts google-api-python-client google-auth-oauthlib
 
       - name: Run Agent
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          UPLOAD_YT: ${{ inputs.upload_yt }}
           USER_TASK: ${{ inputs.task }}
+          AGENT_MODE: ${{ inputs.mode }}
         run: python agent.py
+
+      - name: Save output to repo
+        run: |
+          git config user.name "auto-agent-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add outputs/ || true
+          git diff --staged --quiet || git commit -m "chore: save video and agent output"
+          git push
